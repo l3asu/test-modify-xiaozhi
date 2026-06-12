@@ -22,6 +22,16 @@
 
 #define BUILTIN_LED_GPIO        GPIO_NUM_NC
 #define BOOT_BUTTON_GPIO        GPIO_NUM_0
+
+// External WS2812 RGB LED strip controlled by the AI (self.lamp.*), 3 wires.
+// Wire to Grove Port B (black, labeled I/O/V/G):
+//   strip +5V -> Port B "V" (5V), strip GND -> Port B "G", strip DIN -> Port B "I" (GPIO8).
+// Port B exposes GPIO8 ("I") and GPIO9 ("O"); the "I" pin (GPIO8) drives the data line.
+// NOTE: GPIO drives 3.3V logic while the strip is powered at 5V — fine for
+// short strips; add a level shifter if the first pixel is unreliable.
+#define RGB_LAMP_GPIO       GPIO_NUM_8
+#define RGB_LAMP_LED_COUNT  8
+
 #define VOLUME_UP_BUTTON_GPIO   GPIO_NUM_NC
 #define VOLUME_DOWN_BUTTON_GPIO GPIO_NUM_NC
 

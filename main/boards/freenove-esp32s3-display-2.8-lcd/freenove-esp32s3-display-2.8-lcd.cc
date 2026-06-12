@@ -19,6 +19,8 @@
 #include <esp_timer.h>
 
 #include "led/single_led.h"
+#include "rgb_lamp_controller.h"
+#include "temp_humidity_monitor.h"
 #include "system_reset.h"
 #include "esp_lcd_ili9341.h"
 
@@ -191,6 +193,15 @@ private:
     }
 
     void InitializeTools() {
+        // Expose RGB lamp control to the AI (self.lamp.turn_on/turn_off/set_color/...).
+        static RgbLampController rgb_lamp(RGB_LAMP_GPIO, RGB_LAMP_LED_COUNT);
+
+        // DHT22 environment monitor: RGB traffic-light LED (green/yellow/red),
+        // web dashboard on port 80, on-screen status bar and self.sensor.* tools.
+        static TempHumidityMonitor env_monitor(
+            ENV_DHT_GPIO,
+            ENV_RGB_R_GPIO, ENV_RGB_G_GPIO, ENV_RGB_B_GPIO,
+            DhtSensor::DHT22);
     }
 
 public:

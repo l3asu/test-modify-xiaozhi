@@ -6,6 +6,7 @@
 #include "power_save_timer.h"
 #include "i2c_device.h"
 #include "axp2101.h"
+#include "rgb_lamp_controller.h"
 
 #include <esp_log.h>
 #include <driver/i2c_master.h>
@@ -330,6 +331,13 @@ private:
         camera_->SetHMirror(false);
     }
 
+    void InitializeTools() {
+        // Expose RGB lamp control to the AI (self.lamp.turn_on/turn_off/set_color/...).
+        // WS2812 strip on Grove Port B "I" pin (GPIO8). See config.h for wiring.
+        // start_on=true -> boots white, so it doubles as a wiring/power self-test.
+        static RgbLampController rgb_lamp(RGB_LAMP_GPIO, RGB_LAMP_LED_COUNT, /*start_on=*/true);
+    }
+
 public:
     M5StackCoreS3Board() {
         InitializePowerSaveTimer();
@@ -341,6 +349,7 @@ public:
         InitializeIli9342Display();
         InitializeCamera();
         InitializeFt6336TouchPad();
+        InitializeTools();
         GetBacklight()->RestoreBrightness();
     }
 

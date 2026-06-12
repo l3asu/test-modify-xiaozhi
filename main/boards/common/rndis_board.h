@@ -8,7 +8,7 @@
 #include "iot_eth.h"
 #include "iot_usbh_rndis.h"
 #include "iot_eth_netif_glue.h"
-#include <esp_netif.h>
+#include <sa.h>
 #include <esp_event.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>

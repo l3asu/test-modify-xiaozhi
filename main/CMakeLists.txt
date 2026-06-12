@@ -942,9 +942,13 @@ endif()
 
 # Include EspVideo if target is ESP32S3 or ESP32P4
 if(CONFIG_IDF_TARGET_ESP32S3 OR CONFIG_IDF_TARGET_ESP32P4)
-    list(APPEND SOURCES "boards/common/esp_video.cc"
-                        "boards/common/rndis_board.cc"
-                        )
+    list(APPEND SOURCES "boards/common/esp_video.cc")
+    # rndis_board.cc is only used by the esp32s3-korvo2-v3-rndis board and pulls in
+    # a missing <sa.h> header; only compile it for that board to avoid breaking
+    # every other S3 build.
+    if(CONFIG_BOARD_TYPE_ESP_KORVO2_V3_RNDIS)
+        list(APPEND SOURCES "boards/common/rndis_board.cc")
+    endif()
 endif()
 
 # Include Esp32Camera if target is ESP32S3

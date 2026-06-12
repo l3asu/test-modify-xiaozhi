@@ -19,6 +19,7 @@
 
 #include "axp2101.h"
 #include "power_save_timer.h"
+#include "rgb_lamp_controller.h"
 
 #include "esp_lcd_axs15231b.h"
 
@@ -299,6 +300,13 @@ private:
         ESP_LOGI(TAG, "Touch panel initialized successfully");
     }
 
+    void InitializeTools() {
+        // Expose RGB lamp control to the AI (self.lamp.turn_on/turn_off/set_color/...).
+        // WS2812 strip on the GPIO header (GPIO9). start_on=true -> boots white as a
+        // wiring/power self-test. See config.h for wiring.
+        static RgbLampController rgb_lamp(RGB_LAMP_GPIO, RGB_LAMP_LED_COUNT, /*start_on=*/true);
+    }
+
 public:
     CustomBoard() :
         boot_button_(BOOT_BUTTON_GPIO) {
@@ -317,6 +325,7 @@ public:
 #endif
         InitializeButtons();
         InitializeCamera();
+        InitializeTools();
         GetBacklight()->RestoreBrightness();
     }
 

@@ -21,6 +21,15 @@
 
 #define BUILTIN_LED_GPIO        GPIO_NUM_NC
 #define BOOT_BUTTON_GPIO        GPIO_NUM_0
+
+// External WS2812 RGB LED strip controlled by the AI (self.lamp.*), 3 wires.
+// Wire to the pin header: strip +5V -> "5V", strip GND -> "G", strip DIN -> GPIO9.
+// GPIO9/10/11 are the free header pins (everything else is audio/QSPI-LCD/camera;
+// avoid GPIO19/20 = native USB). GPIO drives 3.3V logic; add a level shifter if
+// the first pixel is unreliable at 5V.
+#define RGB_LAMP_GPIO       GPIO_NUM_21
+#define RGB_LAMP_LED_COUNT  8
+
 #define VOLUME_UP_BUTTON_GPIO   GPIO_NUM_NC
 #define VOLUME_DOWN_BUTTON_GPIO GPIO_NUM_NC
 
