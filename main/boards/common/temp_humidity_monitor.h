@@ -64,9 +64,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 
 // --- Status colors (R, G, B 0-255). Tweak here if you want different hues. ---
@@ -75,12 +77,24 @@
 #define ENV_COLOR_DANGER   255, 0,   0      // red
 #define ENV_COLOR_ERROR    0,   0,   60     // dim blue
 
-// --- LEDC resources. Change if they collide with your board's other PWM. ---
+// --- LEDC resources. Override in the board's config.h (before including this
+// header) if they collide with your board's other PWM users. Note: the common
+// PwmBacklight uses LEDC_TIMER_0 / LEDC_CHANNEL_0 (see backlight.cc). ---
+#ifndef ENV_LEDC_TIMER
 #define ENV_LEDC_TIMER     LEDC_TIMER_2
+#endif
+#ifndef ENV_LEDC_MODE
 #define ENV_LEDC_MODE      LEDC_LOW_SPEED_MODE
+#endif
+#ifndef ENV_LEDC_CH_R
 #define ENV_LEDC_CH_R      LEDC_CHANNEL_3
+#endif
+#ifndef ENV_LEDC_CH_G
 #define ENV_LEDC_CH_G      LEDC_CHANNEL_4
+#endif
+#ifndef ENV_LEDC_CH_B
 #define ENV_LEDC_CH_B      LEDC_CHANNEL_5
+#endif
 
 class TempHumidityMonitor {
 public:
@@ -108,6 +122,22 @@ public:
         danger_c_  = settings.GetInt("danger", 32);  // >= this -> red
         brightness_ = settings.GetInt("bright", 60); // 0-100
 
+        // If a previous auto-probe found the DHT on a different pin, restore
+        // that result (and keep the LED-leg swap consistent) so we don't spend
+        // 20+ seconds re-probing on every boot.
+        int saved_pin = settings.GetInt("dht_pin", -1);
+        if (saved_pin >= 0 && saved_pin != (int)dht_pin_) {
+            gpio_num_t found = (gpio_num_t)saved_pin;
+            if (found == r_pin_)      r_pin_ = dht_pin_;
+            else if (found == g_pin_) g_pin_ = dht_pin_;
+            else if (found == b_pin_) b_pin_ = dht_pin_;
+            ESP_LOGW("EnvMonitor",
+                     "using saved DHT pin GPIO%d (earlier auto-probe result)",
+                     saved_pin);
+            dht_pin_ = found;
+            dht_ = DhtSensor(dht_pin_, dht_type_);
+        }
+
         InitLed();
         SetLedColor(ENV_COLOR_ERROR);   // show "no data yet"
 
@@ -115,7 +145,14 @@ public:
 
         // Background polling task. Reads the DHT, updates the LED + dashboard.
         xTaskCreate(&TempHumidityMonitor::MonitorTask, "env_monitor",
-                    4096, this, 3, &task_handle_);
+                    6144, this, 3, &task_handle_);
+    }
+
+    // Optional: called after every poll with (temp_c, humidity_pct, status,
+    // valid). Lets the board feed other outputs, e.g. a humidity bar on the
+    // WS2812 strip. Called from the monitor task - keep it quick.
+    void SetReadingCallback(std::function<void(float, float, int, bool)> cb) {
+        reading_cb_ = std::move(cb);
     }
 
     ~TempHumidityMonitor() {
@@ -146,6 +183,7 @@ private:
     int warning_c_;
     int danger_c_;
     int brightness_;
+    std::function<void(float, float, int, bool)> reading_cb_;
 
     // Web dashboard.
     httpd_handle_t httpd_ = nullptr;
@@ -154,8 +192,10 @@ private:
 
     // Dashboard widgets (touched only under the display lock).
     lv_obj_t* panel_ = nullptr;
-    lv_obj_t* dot_ = nullptr;
-    lv_obj_t* label_ = nullptr;
+    lv_obj_t* dot_ = nullptr;        // temperature status dot
+    lv_obj_t* label_ = nullptr;      // temperature line
+    lv_obj_t* hum_dot_ = nullptr;    // humidity stage dot
+    lv_obj_t* hum_label_ = nullptr;  // humidity line
     bool auto_show_dashboard_ = true;
 
     // ----------------------- RGB LED (LEDC PWM) ----------------------------
@@ -224,22 +264,22 @@ private:
         if (warning >= danger || warning < -10 || danger > 80) {
             return false;
         }
-        warning_c_ = warning;
-        danger_c_ = danger;
-        Settings settings("env_mon", true);
-        settings.SetInt("warn", warning_c_);
-        settings.SetInt("danger", danger_c_);
-        // Re-evaluate the LED with the new thresholds.
-        float t;
-        bool valid;
+        // Update thresholds and re-evaluate status atomically with respect to
+        // the monitor task, so the LED never reflects a half-applied change.
+        int s = -1;
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
-            t = temperature_;
-            valid = valid_;
+            warning_c_ = warning;
+            danger_c_ = danger;
+            if (valid_) {
+                s = ClassifyTemperature(temperature_);
+                status_.store(s);
+            }
         }
-        if (valid) {
-            int s = ClassifyTemperature(t);
-            status_.store(s);
+        Settings settings("env_mon", true);  // NVS write outside the lock
+        settings.SetInt("warn", warning);
+        settings.SetInt("danger", danger);
+        if (s >= 0) {
             ApplyStatusColor(s);
         }
         return true;
@@ -256,6 +296,13 @@ private:
         if (t >= (float)danger_c_)  return kDanger;
         if (t >= (float)warning_c_) return kWarning;
         return kNormal;
+    }
+
+    // Humidity stage, matching the LED strip bands (level 0-3 / 4-6 / 7+).
+    static const char* HumidityStageName(float h) {
+        if (h < 40.0f) return "DRY";
+        if (h < 70.0f) return "COMFORT";
+        return "HUMID";
     }
 
     static const char* StatusName(int s) {
@@ -280,24 +327,31 @@ private:
             float t = 0, h = 0;
             if (self->dht_.Read(&t, &h)) {
                 fail_count = 0;
-                int status = self->ClassifyTemperature(t);
+                int status;
                 {
                     std::lock_guard<std::mutex> lock(self->data_mutex_);
                     self->temperature_ = t;
                     self->humidity_ = h;
                     self->valid_ = true;
+                    status = self->ClassifyTemperature(t);
+                    self->status_.store(status);
                 }
-                self->status_.store(status);
                 self->ApplyStatusColor(status);
+                if (self->reading_cb_) {
+                    self->reading_cb_(t, h, status, true);
+                }
                 ESP_LOGI("EnvMonitor", "%.1fC  %.1f%%RH  -> %s",
                          t, h, StatusName(status));
             } else if (++fail_count >= 3) {
                 {
                     std::lock_guard<std::mutex> lock(self->data_mutex_);
                     self->valid_ = false;
+                    self->status_.store(kError);
                 }
-                self->status_.store(kError);
                 self->ApplyStatusColor(kError);
+                if (self->reading_cb_) {
+                    self->reading_cb_(0, 0, kError, false);
+                }
                 ESP_LOGW("EnvMonitor", "DHT read failed (GPIO%d)", (int)self->dht_pin_);
                 // One-time wiring helper: maybe the DATA wire landed on one of
                 // the other port pins (JST cables cross over easily).
@@ -351,6 +405,11 @@ private:
                 *led_pin = dht_pin_;
                 dht_pin_ = found;
                 dht_ = DhtSensor(dht_pin_, dht_type_);
+                // Remember the result so the next boot skips the re-probe.
+                {
+                    Settings settings("env_mon", true);
+                    settings.SetInt("dht_pin", (int)dht_pin_);
+                }
                 break;
             }
         }
@@ -375,7 +434,16 @@ private:
         }
     }
 
-    // Display lock must be held.
+    // Humidity stage color, matching the LED strip bands.
+    static lv_color_t StageLvColor(float h) {
+        if (h < 40.0f) return lv_color_make(255, 140, 0);   // dry - orange
+        if (h < 70.0f) return lv_color_make(0, 200, 0);     // comfortable - green
+        return lv_color_make(40, 120, 255);                 // humid - blue
+    }
+
+    // Display lock must be held. Two-line bar so it fits narrow screens:
+    //   [dot] 25.1 C  NORMAL
+    //   [dot] 54 %    COMFORT
     void EnsureDashboard() {
         if (panel_ != nullptr) {
             return;
@@ -387,28 +455,41 @@ private:
         panel_ = lv_obj_create(screen);
         lv_obj_add_flag(panel_, LV_OBJ_FLAG_FLOATING);
         lv_obj_clear_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_size(panel_, LV_PCT(100), 36);
+        lv_obj_set_size(panel_, LV_PCT(100), LV_SIZE_CONTENT);
         lv_obj_align(panel_, LV_ALIGN_BOTTOM_MID, 0, 0);
         lv_obj_set_style_radius(panel_, 0, 0);
         lv_obj_set_style_border_width(panel_, 0, 0);
         lv_obj_set_style_bg_color(panel_, lv_color_black(), 0);
         lv_obj_set_style_bg_opa(panel_, LV_OPA_80, 0);
         lv_obj_set_style_pad_all(panel_, 4, 0);
-        lv_obj_set_style_pad_column(panel_, 8, 0);
-        lv_obj_set_flex_flow(panel_, LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_pad_row(panel_, 2, 0);
+        lv_obj_set_flex_flow(panel_, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_flex_align(panel_, LV_FLEX_ALIGN_START,
-                              LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                              LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
-        dot_ = lv_obj_create(panel_);
-        lv_obj_clear_flag(dot_, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_size(dot_, 22, 22);
-        lv_obj_set_style_radius(dot_, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_border_width(dot_, 0, 0);
-        lv_obj_set_style_pad_all(dot_, 0, 0);
-
-        label_ = lv_label_create(panel_);
-        lv_obj_set_style_text_color(label_, lv_color_white(), 0);
-        lv_label_set_text(label_, "--");
+        auto make_row = [this](lv_obj_t** dot, lv_obj_t** label) {
+            lv_obj_t* row = lv_obj_create(panel_);
+            lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
+            lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_border_width(row, 0, 0);
+            lv_obj_set_style_pad_all(row, 0, 0);
+            lv_obj_set_style_pad_column(row, 8, 0);
+            lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START,
+                                  LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            *dot = lv_obj_create(row);
+            lv_obj_clear_flag(*dot, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_size(*dot, 14, 14);
+            lv_obj_set_style_radius(*dot, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_border_width(*dot, 0, 0);
+            lv_obj_set_style_pad_all(*dot, 0, 0);
+            *label = lv_label_create(row);
+            lv_obj_set_style_text_color(*label, lv_color_white(), 0);
+            lv_label_set_text(*label, "--");
+        };
+        make_row(&dot_, &label_);
+        make_row(&hum_dot_, &hum_label_);
     }
 
     // Display lock must be held.
@@ -418,20 +499,25 @@ private:
         }
         float t, h;
         bool valid;
+        int s;
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             t = temperature_;
             h = humidity_;
             valid = valid_;
+            s = status_.load();  // read with t/h so the dot matches the text
         }
-        int s = status_.load();
         lv_obj_set_style_bg_color(dot_, StatusLvColor(s), 0);
         lv_obj_set_style_bg_opa(dot_, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_opa(hum_dot_, LV_OPA_COVER, 0);
         if (valid) {
-            lv_label_set_text_fmt(label_, "%.1f C   %.0f %%   %s",
-                                  t, h, ToUpper(StatusName(s)));
+            lv_obj_set_style_bg_color(hum_dot_, StageLvColor(h), 0);
+            lv_label_set_text_fmt(label_, "%.1f C  %s", t, ToUpper(StatusName(s)));
+            lv_label_set_text_fmt(hum_label_, "%.0f %%  %s", h, HumidityStageName(h));
         } else {
+            lv_obj_set_style_bg_color(hum_dot_, StatusLvColor(kError), 0);
             lv_label_set_text(label_, "sensor: no data");
+            lv_label_set_text(hum_label_, "--");
         }
     }
 
@@ -476,16 +562,18 @@ private:
     void FillStatusJson(char* buf, size_t len) {
         float t, h;
         bool valid;
+        int s, warn, danger;
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             t = temperature_; h = humidity_; valid = valid_;
+            s = status_.load(); warn = warning_c_; danger = danger_c_;
         }
         snprintf(buf, len,
             "{\"temperature_c\": %.1f, \"humidity_percent\": %.1f, "
-            "\"status\": \"%s\", \"valid\": %s, "
+            "\"status\": \"%s\", \"humidity_stage\": \"%s\", \"valid\": %s, "
             "\"warning\": %d, \"danger\": %d, \"brightness\": %d}",
-            t, h, StatusName(status_.load()), valid ? "true" : "false",
-            warning_c_, danger_c_, brightness_);
+            t, h, StatusName(s), HumidityStageName(h), valid ? "true" : "false",
+            warn, danger, brightness_);
     }
 
     static esp_err_t HandleIndex(httpd_req_t* req) {
@@ -560,6 +648,18 @@ tick();setInterval(tick,5000);
         return httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
     }
 
+    // Strict integer parse: rejects empty strings and trailing garbage
+    // (atoi would silently turn "abc" into 0). Returns false on bad input.
+    static bool ParseInt(const char* s, int* out) {
+        char* end = nullptr;
+        long v = strtol(s, &end, 10);
+        if (end == s || *end != '\0' || v < INT_MIN || v > INT_MAX) {
+            return false;
+        }
+        *out = (int)v;
+        return true;
+    }
+
     // /api/config?warning=28&danger=32&brightness=60 (all keys optional)
     static esp_err_t HandleApiConfig(httpd_req_t* req) {
         auto* self = static_cast<TempHumidityMonitor*>(req->user_ctx);
@@ -572,18 +672,24 @@ tick();setInterval(tick,5000);
         int w = self->warning_c_, d = self->danger_c_;
         bool have_thresholds = false;
         if (httpd_query_key_value(query, "warning", val, sizeof(val)) == ESP_OK) {
-            w = atoi(val);
+            if (!ParseInt(val, &w)) error = "warning: not a number";
             have_thresholds = true;
         }
         if (httpd_query_key_value(query, "danger", val, sizeof(val)) == ESP_OK) {
-            d = atoi(val);
+            if (!ParseInt(val, &d)) error = "danger: not a number";
             have_thresholds = true;
         }
-        if (have_thresholds && !self->SetThresholds(w, d)) {
+        if (error == nullptr && have_thresholds && !self->SetThresholds(w, d)) {
             error = "warning must be < danger (range -10..80)";
         }
-        if (httpd_query_key_value(query, "brightness", val, sizeof(val)) == ESP_OK) {
-            self->SetBrightnessPct(atoi(val));
+        if (error == nullptr &&
+            httpd_query_key_value(query, "brightness", val, sizeof(val)) == ESP_OK) {
+            int b;
+            if (!ParseInt(val, &b) || b < 0 || b > 100) {
+                error = "brightness: must be 0-100";
+            } else {
+                self->SetBrightnessPct(b);
+            }
         }
 
         char buf[224];

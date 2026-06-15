@@ -208,6 +208,35 @@ private:
             ENV_DHT_GPIO,
             ENV_RGB_R_GPIO, ENV_RGB_G_GPIO, ENV_RGB_B_GPIO,
             DhtSensor::DHT22);
+
+        // Humidity bar on the WS2812 strip: 1 LED per full 10% humidity
+        // (10% -> 1 LED, 20% -> 2, ... 72% -> 7; capped at the strip length,
+        // so >= 80% lights all 8). Color shows the humidity stage by level:
+        //   level 0-3  (< 40%)  -> orange : DRY
+        //   level 4-6  (40-69%) -> green  : COMFORTABLE
+        //   level 7-8  (>= 70%) -> blue   : HUMID
+        // Any self.lamp.* command takes the strip back;
+        // self.lamp.bar_mode_on resumes the bar.
+        env_monitor.SetReadingCallback([](float, float h, int, bool valid) {
+            if (!valid) {
+                rgb_lamp.ShowLevelBar(0, 0, 0, 0);   // dark strip on sensor error
+                return;
+            }
+            // Hysteresis: stick to the last shown value until humidity moves
+            // by >= 1%, so the bar doesn't flicker at LED boundaries.
+            static float shown_h = -1000.0f;
+            float dh = h - shown_h;
+            if (dh < 0) dh = -dh;
+            if (dh >= 1.0f) shown_h = h;
+            int lit = (int)(shown_h / 10.0f);                    // floor: 72% -> 7
+            if (lit > RGB_LAMP_LED_COUNT) lit = RGB_LAMP_LED_COUNT;
+            if (lit < 0) lit = 0;
+            uint8_t r = 0, g = 0, b = 0;
+            if (lit <= 3)      { r = 255; g = 120; }   // stage DRY         - orange
+            else if (lit <= 6) { g = 255; }            // stage COMFORTABLE - green
+            else               { g = 40; b = 255; }    // stage HUMID       - blue
+            rgb_lamp.ShowLevelBar(lit, r, g, b);
+        });
     }
 
 public:
